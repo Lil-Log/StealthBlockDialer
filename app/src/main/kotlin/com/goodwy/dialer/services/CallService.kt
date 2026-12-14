@@ -24,6 +24,14 @@ class CallService : InCallService() {
         override fun onStateChanged(call: Call, state: Int) {
             super.onStateChanged(call, state)
 
+            if (CallManager.isStealthCall(call)) {
+                when (state) {
+                    Call.STATE_ACTIVE -> StealthCallTracker.markAnswered(call)
+                    Call.STATE_DISCONNECTED -> StealthCallTracker.finish(call)
+                }
+                return
+            }
+
             callNotificationManager.setupNotification()
 
             if (state == Call.STATE_DISCONNECTED || state == Call.STATE_DISCONNECTING) {
@@ -42,11 +50,20 @@ class CallService : InCallService() {
         CallManager.inCallService = this
         call.registerCallback(callListener)
 
-        // Incoming/Outgoing (locked): high priority (FSI)
-        // Incoming (unlocked): if user opted in, low priority ➜ manual activity start, otherwise high priority (FSI)
-        // Outgoing (unlocked): low priority ➜ manual activity start
         val isOutgoing = call.isOutgoing()
         val isIncoming = !isOutgoing
+        val number = StealthCallPolicy.numberForCall(call)
+        val isStealthIncoming = isIncoming &&
+            (number?.let(StealthCallTracker::consumeScreenedNumber) == true ||
+                StealthCallPolicy.isActiveStealthNumber(this, number))
+        if (isIncoming && number != null) {
+            StealthCallTracker.clearRecentMissedNumber(number)
+        }
+        if (isStealthIncoming) {
+            CallManager.markStealthCall(call)
+            StealthCallTracker.trackIncoming(call, number)
+        }
+
         val isDeviceLocked = !powerManager.isInteractive //|| keyguardManager.isDeviceLocked
         val lowPriority = when {
             isDeviceLocked -> false // High priority on locked screen
@@ -54,11 +71,11 @@ class CallService : InCallService() {
             else -> true
         }
 
-        if (
+        if (!isStealthIncoming && (
             lowPriority
             || !hasPermission(PERMISSION_POST_NOTIFICATIONS)
             || !canUseFullScreenIntent()
-        ) {
+        )) {
             try {
                 val needSelectSIM = isOutgoing && call.details.accountHandle == null
                 startActivity(CallActivity.getStartIntent(this, needSelectSIM = needSelectSIM))
@@ -69,11 +86,12 @@ class CallService : InCallService() {
                 context.baseConfig.lastError = "CallService: $e"
             }
         }
-        callNotificationManager.setupNotification(lowPriority)
+        if (!isStealthIncoming) callNotificationManager.setupNotification(lowPriority)
     }
 
     override fun onCallRemoved(call: Call) {
         super.onCallRemoved(call)
+        StealthCallTracker.finish(call)
         call.unregisterCallback(callListener)
         callNotificationManager.cancelNotification()
         val wasPrimaryCall = call == CallManager.getPrimaryCall()

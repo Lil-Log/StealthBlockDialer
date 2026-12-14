@@ -19,6 +19,7 @@ class CallManager {
         var inCallService: InCallService? = null
         private var call: Call? = null
         private val calls = mutableListOf<Call>()
+        private val stealthCalls = CopyOnWriteArraySet<Call>()
         private val listeners = CopyOnWriteArraySet<CallManagerListener>()
         var isSpeakerOn: Boolean = false
         private var previousAudioRoute: Int = CallAudioState.ROUTE_WIRED_OR_EARPIECE
@@ -46,8 +47,16 @@ class CallManager {
 
         fun onCallRemoved(call: Call) {
             calls.remove(call)
+            stealthCalls.remove(call)
             updateState()
         }
+
+        fun markStealthCall(call: Call) {
+            stealthCalls.add(call)
+        }
+
+        fun isStealthCall(call: Call?): Boolean =
+            call != null && stealthCalls.contains(call)
 
         fun onAudioStateChanged(audioState: CallAudioState) {
             val route = AudioRoute.fromRoute(audioState.route) ?: return
@@ -222,17 +231,59 @@ class CallManager {
             return calls.find { it.isConference() }?.children ?: emptyList()
         }
 
-        fun accept() {
-            call?.answer(VideoProfile.STATE_AUDIO_ONLY)
+        fun accept(): Boolean {
+            val currentCall = call ?: return false
+            val context = inCallService ?: return false
+            if (
+                isStealthCall(currentCall) ||
+                StealthCallPolicy.isActiveStealthNumber(
+                    context,
+                    StealthCallPolicy.numberForCall(currentCall)
+                ) ||
+                StealthCallPolicy.requiresIncomingAuthentication(context, currentCall)
+            ) {
+                return false
+            }
+            currentCall.answer(VideoProfile.STATE_AUDIO_ONLY)
+            return true
+        }
+
+        fun acceptAfterAuthentication(authenticatedCall: Call): Boolean {
+            val context = inCallService ?: return false
+            if (
+                authenticatedCall != call ||
+                authenticatedCall.state != Call.STATE_RINGING ||
+                isStealthCall(authenticatedCall) ||
+                StealthCallPolicy.isActiveStealthNumber(
+                    context,
+                    StealthCallPolicy.numberForCall(authenticatedCall)
+                )
+            ) {
+                return false
+            }
+            authenticatedCall.answer(VideoProfile.STATE_AUDIO_ONLY)
+            return true
         }
 
         fun reject(rejectWithMessage: Boolean = false, textMessage: String? = null) {
-            if (call != null) {
+            val currentCall = call
+            val context = inCallService
+            if (
+                currentCall != null &&
+                (isStealthCall(currentCall) ||
+                    (context != null && StealthCallPolicy.isActiveStealthNumber(
+                        context,
+                        StealthCallPolicy.numberForCall(currentCall)
+                    )))
+            ) {
+                return
+            }
+            if (currentCall != null) {
                 val state = getState()
                 if (state == Call.STATE_RINGING) {
-                    call!!.reject(rejectWithMessage, textMessage)
+                    currentCall.reject(rejectWithMessage, textMessage)
                 } else if (state != Call.STATE_DISCONNECTED && state != Call.STATE_DISCONNECTING) {
-                    call!!.disconnect()
+                    currentCall.disconnect()
                 }
             }
         }

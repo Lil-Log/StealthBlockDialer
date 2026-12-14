@@ -12,7 +12,6 @@ import android.graphics.drawable.LayerDrawable
 import android.graphics.drawable.RippleDrawable
 import android.media.AudioManager
 import android.net.Uri
-import android.telephony.PhoneNumberUtils
 import android.os.*
 import android.telecom.Call
 import android.text.Spannable
@@ -31,7 +30,6 @@ import com.goodwy.commons.extensions.*
 import com.goodwy.commons.helpers.*
 import com.goodwy.commons.models.SimpleListItem
 import com.goodwy.dialer.R
-import com.goodwy.dialer.helpers.StealthBlockedNumbersRepository
 import com.goodwy.dialer.databinding.ActivityCallBinding
 import com.goodwy.dialer.dialogs.ChangeTextDialog
 import com.goodwy.dialer.extensions.*
@@ -49,6 +47,8 @@ import androidx.core.graphics.drawable.toDrawable
 import androidx.core.view.get
 import androidx.core.view.size
 import com.goodwy.dialer.helpers.CallManager.Companion.isSpeakerOn
+import com.goodwy.dialer.helpers.CallAuthenticator
+import com.goodwy.dialer.helpers.StealthCallPolicy
 import com.mikhaellopez.rxanimation.alpha
 import com.mikhaellopez.rxanimation.height
 import com.mikhaellopez.rxanimation.width
@@ -58,6 +58,8 @@ import kotlin.hashCode
 
 class CallActivity : SimpleActivity() {
     companion object {
+        const val EXTRA_AUTHENTICATE_ON_OPEN = "authenticate_on_call_activity_open"
+
         fun getStartIntent(context: Context, needSelectSIM: Boolean = false): Intent {
             val openAppIntent = Intent(context, CallActivity::class.java)
             openAppIntent.putExtra(NEED_SELECT_SIM, needSelectSIM)
@@ -94,6 +96,14 @@ class CallActivity : SimpleActivity() {
         setContentView(binding.root)
 
         if (CallManager.getPhoneState() == NoCall) {
+            finish()
+            return
+        }
+        val initialCall = CallManager.getPrimaryCall()
+        if (initialCall?.state == Call.STATE_RINGING && (
+            CallManager.isStealthCall(initialCall) ||
+            StealthCallPolicy.isActiveStealthNumber(this, StealthCallPolicy.numberForCall(initialCall))
+        )) {
             finish()
             return
         }
@@ -319,12 +329,28 @@ class CallActivity : SimpleActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        setIntent(intent)
         updateState()
+        answerIfRequested()
     }
 
     override fun onResume() {
         super.onResume()
         updateState()
+        answerIfRequested()
+    }
+
+    private fun answerIfRequested() {
+        if (intent.getBooleanExtra(EXTRA_AUTHENTICATE_ON_OPEN, false)) {
+            intent.removeExtra(EXTRA_AUTHENTICATE_ON_OPEN)
+            acceptCall()
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, resultData: Intent?) {
+        super.onActivityResult(requestCode, resultCode, resultData)
+        CallAuthenticator.onActivityResult(this, requestCode, resultCode)
     }
 
     @Suppress("DEPRECATION")
@@ -1419,77 +1445,63 @@ class CallActivity : SimpleActivity() {
                 }
 
                 // A second call has been received but not yet accepted
-                if (call.getStateCompat() == Call.REJECT_REASON_UNWANTED) {
+                if (call.getStateCompat() == Call.STATE_RINGING) {
                     // Determine number and stealth/unknown status before showing accept/decline
                     try {
                         val handle = call.details?.handle?.toString()
                         val number = if (handle != null && handle.startsWith("tel:")) Uri.decode(handle).substringAfter("tel:") else ""
-                        val normalizedNumber = try { PhoneNumberUtils.normalizeNumber(number) } catch (_: Exception) { number }
-                        val stealthList = StealthBlockedNumbersRepository.getStealthBlockedNumbers(applicationContext)
-                        val isStealth = stealthList.any { try { PhoneNumberUtils.normalizeNumber(it) } catch (_: Exception) { it } == normalizedNumber }
+                        val isStealth = StealthCallPolicy.isActiveStealthNumber(applicationContext, number)
 
-                        applicationContext.getContactFromAddress(number) { realContact ->
-                            val isUnknown = realContact == null
+                        runOnUiThread {
+                            binding.apply {
+                                ongoingCallHolder.beGone()
+                                incomingCallHolder.beVisible()
+                                callStatusLabel.text = getString(R.string.is_calling)
+                                RxAnimation.from(binding.callStatusLabel)
+                                    .shake()
+                                    .subscribe()
 
-                            runOnUiThread {
-                                binding.apply {
-                                    ongoingCallHolder.beGone()
-                                    incomingCallHolder.beVisible()
-                                    callStatusLabel.text = getString(R.string.is_calling)
-                                    RxAnimation.from(binding.callStatusLabel)
-                                        .shake()
-                                        .subscribe()
+                                arrayOf(
+                                    callDraggable, callDraggableBackground, callDraggableVertical,
+                                    callLeftArrow, callRightArrow,
+                                    callUpArrow, callDownArrow
+                                ).forEach {
+                                    it.beGone()
+                                }
 
-                                    arrayOf(
-                                        callDraggable, callDraggableBackground, callDraggableVertical,
-                                        callLeftArrow, callRightArrow,
-                                        callUpArrow, callDownArrow
-                                    ).forEach {
-                                        it.beGone()
+                                if (!isStealth) {
+                                    callDecline.beVisible()
+                                    callDecline.setOnClickListener {
+                                        endCall()
                                     }
 
-                                    if (!isStealth && !isUnknown) {
-                                        callDecline.beVisible()
-                                        callDecline.setOnClickListener {
-                                            endCall()
-                                        }
+                                    callAccept.beVisible()
+                                    callAccept.setOnClickListener {
+                                        acceptCall()
+                                    }
 
-                                        callAccept.beVisible()
-                                        callAccept.setOnClickListener {
-                                            acceptCall()
-                                        }
-
-                                        callAcceptAndDecline.apply {
-                                            beVisible()
-                                            setText(R.string.answer_end_other_call)
-                                            setOnClickListener {
-                                                acceptCall()
+                                    callAcceptAndDecline.apply {
+                                        beVisible()
+                                        setText(R.string.answer_end_other_call)
+                                        setOnClickListener {
+                                            acceptCall {
                                                 callActive?.disconnect()
                                             }
                                         }
-                                    } else {
-                                        callDecline.beGone()
-                                        callAccept.beGone()
-                                        callAcceptAndDecline.beGone()
                                     }
+                                } else {
+                                    callDecline.beGone()
+                                    callAccept.beGone()
+                                    callAcceptAndDecline.beGone()
                                 }
                             }
                         }
                     } catch (_: Exception) {
                         runOnUiThread {
                             binding.apply {
-                                callDecline.beVisible()
-                                callDecline.setOnClickListener { endCall() }
-                                callAccept.beVisible()
-                                callAccept.setOnClickListener { acceptCall() }
-                                callAcceptAndDecline.apply {
-                                    beVisible()
-                                    setText(R.string.answer_end_other_call)
-                                    setOnClickListener {
-                                        acceptCall()
-                                        callActive?.disconnect()
-                                    }
-                                }
+                                callDecline.beGone()
+                                callAccept.beGone()
+                                callAcceptAndDecline.beGone()
                             }
                         }
                     }
@@ -1578,41 +1590,60 @@ class CallActivity : SimpleActivity() {
                 checkCalledSIMCard()
 
                 try {
-                    val number = callContact.number.ifEmpty { "" }
-                    val normalizedNumber = try { PhoneNumberUtils.normalizeNumber(number) } catch (_: Exception) { number }
-                    val stealthList = StealthBlockedNumbersRepository.getStealthBlockedNumbers(applicationContext)
-                    val isStealth = stealthList.any { try { PhoneNumberUtils.normalizeNumber(it) } catch (_: Exception) { it } == normalizedNumber }
+                    val number = callContact?.number.orEmpty()
+                    val isStealth = StealthCallPolicy.isActiveStealthNumber(applicationContext, number)
+                    if (isStealth) {
+                        runOnUiThread {
+                            binding.apply {
+                                callAccept.beGone()
+                                callDecline.beGone()
+                                callAcceptAndDecline.beGone()
 
-                    // Check whether the number exists in contacts; if not (unknown) or stealth, hide accept UI
-                    applicationContext.getContactFromAddress(number) { contact ->
-                        val isUnknownContact = contact == null
-                        if (isStealth || isUnknownContact) {
-                            runOnUiThread {
-                                binding.apply {
-                                    callAccept.beGone()
-                                    callDecline.beGone()
-                                    callAcceptAndDecline.beGone()
-
-                                    // Hide swipe/drag accept controls as well
-                                    callDraggable.beGone()
-                                    callDraggableBackground.beGone()
-                                    callDraggableVertical.beGone()
-                                    callLeftArrow.beGone()
-                                    callRightArrow.beGone()
-                                    callUpArrow.beGone()
-                                    callDownArrow.beGone()
-                                }
+                                callDraggable.beGone()
+                                callDraggableBackground.beGone()
+                                callDraggableVertical.beGone()
+                                callLeftArrow.beGone()
+                                callRightArrow.beGone()
+                                callUpArrow.beGone()
+                                callDownArrow.beGone()
                             }
                         }
                     }
                 } catch (_: Exception) {
+                    applicationContext.baseConfig.lastError = "CallActivity: 스텔스 번호 확인 실패"
+                    runOnUiThread {
+                        binding.apply {
+                            callAccept.beGone()
+                            callDecline.beGone()
+                            callAcceptAndDecline.beGone()
+                            callDraggable.beGone()
+                            callDraggableBackground.beGone()
+                            callDraggableVertical.beGone()
+                            callLeftArrow.beGone()
+                            callRightArrow.beGone()
+                            callUpArrow.beGone()
+                            callDownArrow.beGone()
+                        }
+                    }
                 }
             }
         }
     }
 
-    private fun acceptCall() {
-        CallManager.accept()
+    private fun acceptCall(afterAccepted: (() -> Unit)? = null) {
+        val call = CallManager.getPrimaryCall() ?: return
+        val number = StealthCallPolicy.numberForCall(call)
+        if (CallManager.isStealthCall(call) || StealthCallPolicy.isActiveStealthNumber(this, number)) return
+
+        if (StealthCallPolicy.requiresIncomingAuthentication(this, call)) {
+            CallAuthenticator.authenticate(
+                activity = this,
+                reason = getString(R.string.call_authentication_unknown_incoming),
+                onSuccess = {
+                    if (CallManager.acceptAfterAuthentication(call)) afterAccepted?.invoke()
+                }
+            )
+        } else if (CallManager.accept()) afterAccepted?.invoke()
     }
 
     private fun initOutgoingCallUI() {

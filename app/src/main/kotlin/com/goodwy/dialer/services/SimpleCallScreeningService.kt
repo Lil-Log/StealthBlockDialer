@@ -11,6 +11,8 @@ import com.goodwy.commons.helpers.ContactLookupResult
 import com.goodwy.commons.helpers.SimpleContactsHelper
 import com.goodwy.commons.helpers.isQPlus
 import com.goodwy.dialer.extensions.config
+import com.goodwy.dialer.helpers.StealthCallPolicy
+import com.goodwy.dialer.helpers.StealthCallTracker
 import com.goodwy.dialer.models.Events
 import org.greenrobot.eventbus.EventBus
 
@@ -18,6 +20,13 @@ class SimpleCallScreeningService : CallScreeningService() {
 
     override fun onScreenCall(callDetails: Call.Details) {
         val number = callDetails.handle?.schemeSpecificPart
+        if (number != null && StealthCallPolicy.isActiveStealthNumber(this, number)) {
+            StealthCallTracker.markScreenedNumber(number)
+            val response = CallResponse.Builder().setSilenceCall(true).build()
+            respondToCall(callDetails, response)
+            return
+        }
+
         when {
             //To speed things up, we will not check any conditions if blocking is disabled
             !baseConfig.blockingEnabled -> {

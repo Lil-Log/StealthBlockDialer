@@ -2,15 +2,12 @@
 
 <img src="app/src/main/res/drawable/ic_launcher.png" width="120" alt="App icon"/>
 
-# What I need to edit(Use Ctrl + Shift + N) :
-C:\Users\bj441\StudioProjects\StealthBlockDialer\app\src\main\kotlin\com\goodwy\dialer\activities\CallActivity.kt : Find the word "acceptCall"
-C:\Users\bj441\StudioProjects\StealthBlockDialer\app\src\main\kotlin\com\goodwy\dialer\receivers\CallActionReceiver.kt : line 20
-SettingsActivity.kt line:372 이 intent를 startActivity() 안에 넣으면, 차단 전화번호 설정하는 화면이 열림. 이 화면 복제해서 Stealth 차단번호 관리 화면 만들 수 있을 듯.
+## 스텔스 차단 기능
 
-AI Prompt: Make a Stealth Block numbers manage screen that meets the following:
-1. Stealth number add feature where a user inputs a phone number and presses a plus button, that number is now registered as a stealth-blocked number.
-2. List of stealth blocked numbers.
-p.s. stealth blocked nubmers are different from regular blocked numbers, which means they have to use seperate storage.
+- 스텔스 차단 번호는 시스템 차단 목록과 분리된 별도 Room 데이터베이스에 저장됩니다.
+- 번호마다 요일과 시작/종료 시각을 지정할 수 있으며, 일정을 지정하지 않으면 매일 하루 종일 차단됩니다.
+- 활성 시간에 걸려온 전화는 거절하지 않고 벨소리와 화면 표시를 억제하며, 부재중이면 빨간색 알림으로 표시합니다.
+- 연락처에 없는 번호의 수신 및 보호 대상 번호로 발신할 때 기기 생체인증 또는 잠금화면 인증을 요구합니다.
 
 --------------------------
 

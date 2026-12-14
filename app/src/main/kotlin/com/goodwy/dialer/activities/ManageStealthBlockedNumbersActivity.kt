@@ -1,49 +1,35 @@
 package com.goodwy.dialer.activities
 
-import android.app.Application
+import android.app.TimePickerDialog
+import android.graphics.Typeface
 import android.os.Bundle
 import android.telephony.PhoneNumberUtils
+import android.util.Log
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.widget.Button
+import android.widget.CheckBox
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
 import android.widget.Toast
-import androidx.activity.compose.setContent
-import androidx.activity.viewModels
-import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.Delete
-import androidx.compose.material3.Card
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.SmallTopAppBar
-import androidx.compose.material3.Text
-import androidx.compose.runtime.*
-import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.unit.dp
-import androidx.lifecycle.AndroidViewModel
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.lifecycle.viewModelScope
+import androidx.appcompat.app.AlertDialog
 import com.goodwy.commons.activities.BaseSimpleActivity
-import com.goodwy.commons.compose.extensions.enableEdgeToEdgeSimple
-import com.goodwy.commons.compose.theme.AppThemeSurface
 import com.goodwy.commons.helpers.APP_ICON_IDS
 import com.goodwy.commons.helpers.APP_LAUNCHER_NAME
+import com.goodwy.commons.helpers.ensureBackgroundThread
+import com.goodwy.commons.extensions.getProperTextColor
 import com.goodwy.dialer.R
+import com.goodwy.dialer.databases.StealthBlockedNumber
 import com.goodwy.dialer.helpers.StealthBlockedNumbersRepository
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.launch
 
 class ManageStealthBlockedNumbersActivity : BaseSimpleActivity() {
-    private val stealthViewModel by viewModels<StealthBlockedNumbersViewModel>()
+    private lateinit var numberInput: EditText
+    private lateinit var errorLabel: TextView
+    private lateinit var numbersContainer: LinearLayout
+    private var numbers: List<StealthBlockedNumber> = emptyList()
 
     override fun getAppIconIDs() = intent.getIntegerArrayListExtra(APP_ICON_IDS) ?: ArrayList()
 
@@ -53,156 +39,371 @@ class ManageStealthBlockedNumbersActivity : BaseSimpleActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdgeSimple()
-
-        setContent {
-            val stealthNumbers by stealthViewModel.stealthNumbers.collectAsStateWithLifecycle()
-            AppThemeSurface {
-                StealthBlockedNumbersScreen(
-                    stealthNumbers = stealthNumbers,
-                    onAddStealthNumber = { stealthViewModel.addStealthNumber(it) },
-                    onRemoveStealthNumber = { stealthViewModel.removeStealthNumber(it) }
-                )
-            }
-        }
+        setContentView(createContentView())
+        refreshNumbers()
     }
 
-    internal class StealthBlockedNumbersViewModel(application: Application) : AndroidViewModel(application) {
-        private val _stealthNumbers = MutableStateFlow<List<String>>(emptyList())
-        val stealthNumbers = _stealthNumbers.asStateFlow()
-
-        init {
-            updateStealthNumbers()
+    private fun createContentView(): View {
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(12), dp(20), dp(20))
+        }
+        val scrollView = ScrollView(this).apply {
+            isFillViewport = true
+            addView(content)
         }
 
-        fun addStealthNumber(number: String) {
-            viewModelScope.launch(Dispatchers.IO) {
-                StealthBlockedNumbersRepository.addStealthBlockedNumber(getApplication(), number)
-                updateStealthNumbers()
-            }
-        }
-
-        fun removeStealthNumber(number: String) {
-            viewModelScope.launch(Dispatchers.IO) {
-                StealthBlockedNumbersRepository.removeStealthBlockedNumber(getApplication(), number)
-                updateStealthNumbers()
-            }
-        }
-
-        private fun updateStealthNumbers() {
-            viewModelScope.launch(Dispatchers.IO) {
-                _stealthNumbers.value = StealthBlockedNumbersRepository.getStealthBlockedNumbers(getApplication())
-            }
-        }
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun StealthBlockedNumbersScreen(
-    stealthNumbers: List<String>,
-    onAddStealthNumber: (String) -> Unit,
-    onRemoveStealthNumber: (String) -> Unit
-) {
-    val context = LocalContext.current
-    var inputValue by rememberSaveable { mutableStateOf("") }
-    var errorText by rememberSaveable { mutableStateOf<String?>(null) }
-
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(16.dp)
-    ) {
-        SmallTopAppBar(title = { Text(stringResource(R.string.stealth_blocked_numbers_title)) })
-
-        Spacer(modifier = Modifier.height(16.dp))
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            OutlinedTextField(
-                value = inputValue,
-                onValueChange = {
-                    inputValue = it
-                    if (errorText != null) errorText = null
-                },
-                modifier = Modifier.weight(1f),
-                label = { Text(stringResource(R.string.add_stealth_blocked_number_hint)) },
-                singleLine = true
-            )
-            Spacer(modifier = Modifier.width(8.dp))
-            IconButton(
-                onClick = {
-                    val normalized = PhoneNumberUtils.normalizeNumber(inputValue.trim())
-                    when {
-                        normalized.isBlank() -> errorText = stringResource(R.string.stealth_blocked_number_invalid)
-                        stealthNumbers.contains(normalized) -> errorText = stringResource(R.string.stealth_blocked_number_duplicate)
-                        else -> {
-                            onAddStealthNumber(normalized)
-                            inputValue = ""
-                            Toast.makeText(context, stringResource(R.string.stealth_blocked_number_added), Toast.LENGTH_SHORT).show()
-                        }
-                    }
-                }
-            ) {
-                Icon(imageVector = Icons.Rounded.Add, contentDescription = stringResource(R.string.add_button))
-            }
-        }
-
-        if (!errorText.isNullOrBlank()) {
-            Text(
-                text = errorText!!,
-                color = MaterialTheme.colorScheme.error,
-                modifier = Modifier.padding(top = 8.dp)
-            )
-        }
-
-        Spacer(modifier = Modifier.height(24.dp))
-
-        Text(
-            text = stringResource(R.string.stealth_blocked_numbers_list_label),
-            style = MaterialTheme.typography.titleMedium
+        content.addView(
+            TextView(this).apply {
+                text = getString(R.string.stealth_blocked_numbers_title)
+                textSize = 22f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(getProperTextColor())
+            },
+            matchWidthWrapHeight()
         )
 
-        Spacer(modifier = Modifier.height(8.dp))
+        val inputRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        numberInput = EditText(this).apply {
+            hint = getString(R.string.add_stealth_blocked_number_hint)
+            inputType = android.text.InputType.TYPE_CLASS_PHONE
+            setSingleLine(true)
+        }
+        inputRow.addView(numberInput, LinearLayout.LayoutParams(0, dp(56), 1f))
+        inputRow.addView(Button(this).apply {
+            text = getString(R.string.add_button)
+            setOnClickListener { addNumber() }
+        }, wrapContentWrapHeight())
+        content.addView(inputRow, matchWidthWrapHeight())
 
-        if (stealthNumbers.isEmpty()) {
-            Text(
-                text = stringResource(R.string.stealth_blocked_numbers_empty),
-                style = MaterialTheme.typography.bodyMedium
-            )
-        } else {
-            LazyColumn(
-                modifier = Modifier.fillMaxSize(),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                items(stealthNumbers, key = { it }) { number ->
-                    Card(modifier = Modifier.fillMaxWidth()) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(12.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = number,
-                                modifier = Modifier.weight(1f),
-                                style = MaterialTheme.typography.bodyLarge
-                            )
-                            IconButton(onClick = {
-                                onRemoveStealthNumber(number)
-                                Toast.makeText(context, stringResource(R.string.stealth_blocked_number_removed), Toast.LENGTH_SHORT).show()
-                            }) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Delete,
-                                    contentDescription = stringResource(R.string.remove_stealth_blocked_number)
-                                )
-                            }
-                        }
+        errorLabel = TextView(this).apply {
+            setTextColor(getColor(R.color.red_missed))
+            visibility = View.GONE
+        }
+        content.addView(errorLabel, matchWidthWrapHeight())
+
+        content.addView(
+            TextView(this).apply {
+                text = getString(R.string.stealth_blocked_numbers_list_label)
+                textSize = 18f
+                typeface = Typeface.DEFAULT_BOLD
+                setPadding(0, dp(20), 0, dp(8))
+                setTextColor(getProperTextColor())
+            },
+            matchWidthWrapHeight()
+        )
+        numbersContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        content.addView(numbersContainer, matchWidthWrapHeight())
+        return scrollView
+    }
+
+    private fun addNumber() {
+        val normalized = PhoneNumberUtils.normalizeNumber(numberInput.text.toString().trim())
+        when {
+            normalized.isBlank() -> showError(R.string.stealth_blocked_number_invalid)
+            numbers.any { it.number == normalized } -> showError(R.string.stealth_blocked_number_duplicate)
+            else -> {
+                errorLabel.visibility = View.GONE
+                persist {
+                    StealthBlockedNumbersRepository.addStealthBlockedNumber(this, normalized)
+                    runOnUiThread {
+                        numberInput.text.clear()
+                        Toast.makeText(
+                            this,
+                            R.string.stealth_blocked_number_added,
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        refreshNumbers()
                     }
                 }
             }
         }
+    }
+
+    private fun refreshNumbers() {
+        ensureBackgroundThread {
+            try {
+                val latestNumbers =
+                    StealthBlockedNumbersRepository.getStealthBlockedNumberEntries(this)
+                runOnUiThread {
+                    numbers = latestNumbers
+                    renderNumbers()
+                }
+            } catch (exception: Exception) {
+                Log.e(TAG, "스텔스 차단 목록을 불러오지 못했습니다", exception)
+                runOnUiThread { Toast.makeText(this, R.string.stealth_database_error, Toast.LENGTH_LONG).show() }
+            }
+        }
+    }
+
+    private fun renderNumbers() {
+        numbersContainer.removeAllViews()
+        if (numbers.isEmpty()) {
+            numbersContainer.addView(
+                TextView(this).apply {
+                    text = getString(R.string.stealth_blocked_numbers_empty)
+                    setTextColor(getProperTextColor())
+                },
+                matchWidthWrapHeight()
+            )
+            return
+        }
+
+        numbers.forEachIndexed { index, number ->
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(0, dp(8), 0, dp(8))
+            }
+            val actions = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            actions.addView(
+                TextView(this).apply {
+                    text = number.number
+                    textSize = 17f
+                    setTextColor(getProperTextColor())
+                },
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            )
+            actions.addView(Button(this).apply {
+                text = getString(R.string.stealth_schedule_configure)
+                setOnClickListener { showScheduleDialog(number) }
+            }, wrapContentWrapHeight())
+            actions.addView(Button(this).apply {
+                text = getString(R.string.stealth_delete_button)
+                contentDescription = getString(R.string.remove_stealth_blocked_number)
+                setOnClickListener { removeNumber(number.number) }
+            }, wrapContentWrapHeight())
+            row.addView(actions, matchWidthWrapHeight())
+            row.addView(
+                TextView(this).apply {
+                    text = getScheduleSummary(number)
+                    textSize = 14f
+                    setTextColor(getProperTextColor())
+                },
+                matchWidthWrapHeight()
+            )
+            numbersContainer.addView(row, matchWidthWrapHeight())
+
+            if (index != numbers.lastIndex) {
+                numbersContainer.addView(View(this).apply {
+                    setBackgroundColor(getColor(R.color.divider))
+                }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)))
+            }
+        }
+    }
+
+    private fun getScheduleSummary(number: StealthBlockedNumber): String {
+        if (!number.scheduleEnabled) return getString(R.string.stealth_schedule_always)
+        val dayNames = listOf(
+            R.string.stealth_day_sunday,
+            R.string.stealth_day_monday,
+            R.string.stealth_day_tuesday,
+            R.string.stealth_day_wednesday,
+            R.string.stealth_day_thursday,
+            R.string.stealth_day_friday,
+            R.string.stealth_day_saturday
+        )
+        val selectedDays = dayNames.mapIndexedNotNull { index, resource ->
+            if (number.daysOfWeekMask and (1 shl index) != 0) getString(resource) else null
+        }.joinToString(", ")
+        return getString(
+            R.string.stealth_schedule_summary,
+            selectedDays,
+            formatTime(number.startMinute),
+            formatTime(number.endMinute)
+        )
+    }
+
+    private fun showScheduleDialog(number: StealthBlockedNumber) {
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), 0, dp(20), 0)
+        }
+        val enabled = CheckBox(this).apply {
+            text = getString(R.string.stealth_schedule_enable)
+            isChecked = number.scheduleEnabled
+        }
+        content.addView(enabled, matchWidthWrapHeight())
+
+        val dayChecks = mutableListOf<CheckBox>()
+        val dayGrid = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val dayResources = listOf(
+            R.string.stealth_day_sunday,
+            R.string.stealth_day_monday,
+            R.string.stealth_day_tuesday,
+            R.string.stealth_day_wednesday,
+            R.string.stealth_day_thursday,
+            R.string.stealth_day_friday,
+            R.string.stealth_day_saturday
+        )
+        dayResources.chunked(4).forEachIndexed { rowIndex, resources ->
+            val dayRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            resources.forEachIndexed { columnIndex, resource ->
+                val dayIndex = rowIndex * 4 + columnIndex
+                val checkBox = CheckBox(this).apply {
+                    text = getString(resource)
+                    isChecked = if (number.scheduleEnabled) {
+                        number.daysOfWeekMask and (1 shl dayIndex) != 0
+                    } else {
+                        true
+                    }
+                }
+                dayChecks.add(checkBox)
+                dayRow.addView(checkBox, LinearLayout.LayoutParams(0, wrapContent, 1f))
+            }
+            dayGrid.addView(dayRow, matchWidthWrapHeight())
+        }
+        content.addView(dayGrid, matchWidthWrapHeight())
+
+        var startMinute = number.startMinute
+        var endMinute = number.endMinute
+        val timeRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        val startButton = Button(this).apply {
+            setOnClickListener {
+                showTimePicker(startMinute) {
+                    startMinute = it
+                    text = "${getString(R.string.stealth_schedule_start)} ${formatTime(it)}"
+                }
+            }
+        }
+        val endButton = Button(this).apply {
+            setOnClickListener {
+                showTimePicker(endMinute) {
+                    endMinute = it
+                    text = "${getString(R.string.stealth_schedule_end)} ${formatTime(it)}"
+                }
+            }
+        }
+        startButton.text = "${getString(R.string.stealth_schedule_start)} ${formatTime(startMinute)}"
+        endButton.text = "${getString(R.string.stealth_schedule_end)} ${formatTime(endMinute)}"
+        timeRow.addView(startButton, LinearLayout.LayoutParams(0, wrapContent, 1f))
+        timeRow.addView(endButton, LinearLayout.LayoutParams(0, wrapContent, 1f))
+        content.addView(timeRow, matchWidthWrapHeight())
+        content.addView(
+            TextView(this).apply {
+                text = getString(R.string.stealth_schedule_overnight_hint)
+                setTextColor(getProperTextColor())
+                setPadding(0, dp(8), 0, 0)
+            },
+            matchWidthWrapHeight()
+        )
+        content.addView(
+            TextView(this).apply {
+                text = getString(R.string.stealth_schedule_always_hint)
+                setTextColor(getProperTextColor())
+                setPadding(0, dp(4), 0, 0)
+            },
+            matchWidthWrapHeight()
+        )
+        content.addView(
+            TextView(this).apply {
+                text = getString(R.string.stealth_schedule_equal_times_hint)
+                setTextColor(getProperTextColor())
+                setPadding(0, dp(4), 0, 0)
+            },
+            matchWidthWrapHeight()
+        )
+
+        fun updateVisibility() {
+            val visibility = if (enabled.isChecked) View.VISIBLE else View.GONE
+            dayGrid.visibility = visibility
+            timeRow.visibility = visibility
+        }
+        enabled.setOnCheckedChangeListener { _, _ -> updateVisibility() }
+        updateVisibility()
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(R.string.stealth_schedule_title)
+            .setView(content)
+            .setPositiveButton(R.string.stealth_schedule_save, null)
+            .setNegativeButton(R.string.stealth_schedule_cancel, null)
+            .create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                if (enabled.isChecked && dayChecks.none { it.isChecked }) {
+                    Toast.makeText(this, R.string.stealth_schedule_days_required, Toast.LENGTH_SHORT).show()
+                    return@setOnClickListener
+                }
+                val dayMask = dayChecks.mapIndexedNotNull { index, checkBox ->
+                    if (checkBox.isChecked) 1 shl index else null
+                }.sum()
+                persist {
+                    StealthBlockedNumbersRepository.updateSchedule(
+                        this,
+                        number.number,
+                        enabled.isChecked,
+                        dayMask,
+                        startMinute,
+                        endMinute
+                    )
+                    runOnUiThread {
+                        dialog.dismiss()
+                        refreshNumbers()
+                    }
+                }
+            }
+        }
+        dialog.show()
+    }
+
+    private fun showTimePicker(currentMinute: Int, onTimeSelected: (Int) -> Unit) {
+        TimePickerDialog(
+            this,
+            { _, hour, minute -> onTimeSelected(hour * 60 + minute) },
+            currentMinute / 60,
+            currentMinute % 60,
+            true
+        ).show()
+    }
+
+    private fun removeNumber(number: String) {
+        persist {
+            StealthBlockedNumbersRepository.removeStealthBlockedNumber(this, number)
+            runOnUiThread {
+                Toast.makeText(this, R.string.stealth_blocked_number_removed, Toast.LENGTH_SHORT).show()
+                refreshNumbers()
+            }
+        }
+    }
+
+    private fun persist(action: () -> Unit) {
+        ensureBackgroundThread {
+            try {
+                action()
+            } catch (exception: Exception) {
+                Log.e(TAG, "스텔스 차단 설정을 저장하지 못했습니다", exception)
+                runOnUiThread { Toast.makeText(this, R.string.stealth_database_error, Toast.LENGTH_LONG).show() }
+            }
+        }
+    }
+
+    private fun showError(messageId: Int) {
+        errorLabel.setText(messageId)
+        errorLabel.visibility = View.VISIBLE
+    }
+
+    private fun matchWidthWrapHeight() =
+        LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+
+    private fun wrapContentWrapHeight() =
+        LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    private fun formatTime(minuteOfDay: Int): String =
+        "%02d:%02d".format(minuteOfDay / 60, minuteOfDay % 60)
+
+    companion object {
+        private const val TAG = "ManageStealthNumbers"
+        private const val wrapContent = ViewGroup.LayoutParams.WRAP_CONTENT
     }
 }

@@ -11,8 +11,6 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.drawable.Icon
 import android.telecom.Call
-import android.telephony.PhoneNumberUtils
-import com.goodwy.dialer.helpers.StealthBlockedNumbersRepository
 import android.view.View.VISIBLE
 import android.widget.RemoteViews
 import com.goodwy.commons.extensions.*
@@ -21,6 +19,7 @@ import com.goodwy.commons.helpers.isSPlus
 import com.goodwy.dialer.R
 import com.goodwy.dialer.activities.CallActivity
 import com.goodwy.dialer.extensions.audioManager
+import com.goodwy.dialer.extensions.getContactFromAddress
 import com.goodwy.dialer.extensions.getCountryByNumber
 import com.goodwy.dialer.models.AudioRoute
 import com.goodwy.dialer.receivers.CallActionReceiver
@@ -44,6 +43,7 @@ class CallNotificationManager(private val context: Context) {
     }
 
     fun setupNotification(lowPriority: Boolean = false) {
+        if (CallManager.isStealthCall(CallManager.getPrimaryCall())) return
         isServiceActive = true
         try {
             if (isSPlus()) setupNotificationNew(lowPriority) else setupNotificationOld(lowPriority)
@@ -111,10 +111,7 @@ class CallNotificationManager(private val context: Context) {
             }
 
             val numberForCheck = callContact.number.ifEmpty { "" }
-            val normalizedNumberForCheck = try { PhoneNumberUtils.normalizeNumber(numberForCheck) } catch (_: Exception) { numberForCheck }
-            val isStealth = StealthBlockedNumbersRepository.getStealthBlockedNumbers(context).any { try { PhoneNumberUtils.normalizeNumber(it) } catch (_: Exception) { it } == normalizedNumberForCheck }
-            val isUnknownContact = callContact.name == callContact.number
-
+            val isStealth = StealthCallPolicy.isActiveStealthNumber(context, numberForCheck)
             val callerNumberType = if (callContact.name == callContact.number) {
                 callContact.number.getCountryByNumber()
             } else callContact.numberLabel
@@ -131,8 +128,9 @@ class CallNotificationManager(private val context: Context) {
             val isSpeakerOn = CallManager.getCallAudioRoute() == AudioRoute.SPEAKER
 
             // Ensure whether the number belongs to a contact using existing helper
-            context.getContactFromAddress(numberForCheck) { contact ->
-                val isUnknown = contact == null
+            context.getContactFromAddress(numberForCheck) { _ ->
+                val requiresAuthentication =
+                    StealthCallPolicy.requiresIncomingAuthentication(context, CallManager.getPrimaryCall())
 
                 val collapsedView = RemoteViews(context.packageName, R.layout.call_notification).apply {
                     setText(R.id.notification_caller_name, callerName)
@@ -142,9 +140,9 @@ class CallNotificationManager(private val context: Context) {
                     }
                     setText(R.id.notification_call_status, context.getString(contentTextId))
                     // Incoming call (accept/reject)
-                    setVisibleIf(R.id.notification_actions_holder, callState == Call.STATE_RINGING && !isStealth && !isUnknown)
+                    setVisibleIf(R.id.notification_actions_holder, callState == Call.STATE_RINGING && !isStealth && !requiresAuthentication)
                     setOnClickPendingIntent(R.id.notification_decline_call, declinePendingIntent)
-                    if (!isStealth && !isUnknown) setOnClickPendingIntent(R.id.notification_accept_call, acceptPendingIntent)
+                    if (!isStealth && !requiresAuthentication) setOnClickPendingIntent(R.id.notification_accept_call, acceptPendingIntent)
 
                     // Active call (microphone/speaker)
                     setVisibleIf(R.id.notification_actions_call_holder, callState != Call.STATE_RINGING)
@@ -255,8 +253,7 @@ class CallNotificationManager(private val context: Context) {
                     PendingIntent.getActivity(context, 1, openAppIntent, PendingIntent.FLAG_MUTABLE)
 
                 val numberForCheckNew = callContact.number.ifEmpty { "" }
-                val normalizedNumberForCheckNew = try { PhoneNumberUtils.normalizeNumber(numberForCheckNew) } catch (_: Exception) { numberForCheckNew }
-                val isStealthNew = StealthBlockedNumbersRepository.getStealthBlockedNumbers(context).any { try { PhoneNumberUtils.normalizeNumber(it) } catch (_: Exception) { it } == normalizedNumberForCheckNew }
+                val isStealthNew = StealthCallPolicy.isActiveStealthNumber(context, numberForCheckNew)
 
                 val declineCallIntent = Intent(context, CallActionReceiver::class.java)
                 declineCallIntent.action = DECLINE_CALL
@@ -268,19 +265,23 @@ class CallNotificationManager(private val context: Context) {
                         PendingIntent.FLAG_CANCEL_CURRENT or PendingIntent.FLAG_MUTABLE
                     )
 
-                // Check whether a contact exists for this number before enabling accept action
-                context.getContactFromAddress(numberForCheckNew) { contact ->
-                    val isUnknownNew = contact == null
-
                     val acceptCallIntent = Intent(context, CallActionReceiver::class.java)
                     acceptCallIntent.action = ACCEPT_CALL
-                    val acceptPendingIntent = if (!isStealthNew && !isUnknownNew) {
+                    val acceptPendingIntent = if (!isStealthNew) {
                         PendingIntent.getBroadcast(
                             context,
                             ACCEPT_CALL_CODE,
                             acceptCallIntent,
-                            PendingIntent.FLAG_CANCEL_CURRENT or PendingIntent.FLAG_MUTABLE)
-                    } else null
+                            PendingIntent.FLAG_CANCEL_CURRENT or PendingIntent.FLAG_MUTABLE
+                        )
+                    } else {
+                        PendingIntent.getActivity(
+                            context,
+                            ACCEPT_CALL_CODE,
+                            CallActivity.getStartIntent(context),
+                            PendingIntent.FLAG_CANCEL_CURRENT or PendingIntent.FLAG_MUTABLE
+                        )
+                    }
 
                 val name = callContact.name.ifEmpty { context.getString(R.string.unknown_caller) }
                 var callerName = name
@@ -416,7 +417,7 @@ class CallNotificationManager(private val context: Context) {
                     // If the call is no longer there, we turn off the notification just in case
                     notificationManager.cancel(CALL_NOTIFICATION_ID)
                 }
-            }
+                }
         } catch (e: Exception) {
             cancelNotification()
             context.baseConfig.lastError = "CallNotificationManager().setupNotificationNew(): $e"

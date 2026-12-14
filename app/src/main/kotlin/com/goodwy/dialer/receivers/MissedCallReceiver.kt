@@ -9,6 +9,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.Color
 import android.os.Handler
 import android.os.Looper
 import android.telecom.TelecomManager
@@ -30,6 +31,9 @@ import com.goodwy.dialer.helpers.*
 class MissedCallReceiver : BroadcastReceiver() {
 
     companion object {
+        private const val MISSED_CALL_CHANNEL_ID = "right_dialer_missed_call"
+        private const val STEALTH_MISSED_CALL_CHANNEL_ID = "right_dialer_stealth_missed_call"
+
         // We keep track of missed calls by number
         private val missedCallCounts = mutableMapOf<String, Int>()
 
@@ -60,13 +64,16 @@ class MissedCallReceiver : BroadcastReceiver() {
                 if (notificationCount != 0) {
                     val phoneNumber = extras.getString(TelecomManager.EXTRA_NOTIFICATION_PHONE_NUMBER)
                         ?: context.getString(R.string.unknown_caller)
+                    val isStealthMissedCall =
+                        StealthCallTracker.isRecentMissedNumber(phoneNumber) ||
+                            StealthCallPolicy.isActiveStealthNumber(context, phoneNumber)
 
                     // Increase the counter for this number
                     val currentCount = missedCallCounts[phoneNumber] ?: 0
                     val newCount = currentCount + 1
                     missedCallCounts[phoneNumber] = newCount
 
-                    createNotificationChannel(context)
+                    createNotificationChannel(context, isStealthMissedCall)
 
                     val privateCursor = context.getMyContactsCursor(favoritesOnly = false, withPhoneNumbersOnly = true)
                     try {
@@ -85,7 +92,12 @@ class MissedCallReceiver : BroadcastReceiver() {
                                 SimpleContactsHelper(context).getColoredContactIcon(name).convertToBitmap()
                             }
 
-                            var callerName = name
+                            var callerName = if (
+                                isStealthMissedCall &&
+                                name == context.getString(R.string.unknown_caller)
+                            ) {
+                                context.getString(R.string.stealth_missed_call_unknown_caller)
+                            } else name
                             if (simpleContact != null) {
                                 val specificPhoneNumber = simpleContact.phoneNumbers.firstOrNull { it.normalizedNumber == phoneNumber.normalizePhoneNumber() }
                                 if (specificPhoneNumber != null) {
@@ -99,7 +111,14 @@ class MissedCallReceiver : BroadcastReceiver() {
                             Handler(Looper.getMainLooper()).post {
                                 notificationManager.notify(
                                     phoneNumber.hashCode(),
-                                    buildNotification(context, callerName, phoneNumber, bitmap, newCount)
+                                    buildNotification(
+                                        context,
+                                        callerName,
+                                        phoneNumber,
+                                        bitmap,
+                                        newCount,
+                                        isStealthMissedCall
+                                    )
                                 )
                             }
                         }
@@ -110,11 +129,24 @@ class MissedCallReceiver : BroadcastReceiver() {
                             val name = helper.getNameFromPhoneNumber(phoneNumber)
                             val photoUri = helper.getPhotoUriFromPhoneNumber(phoneNumber)
                             val bitmap = context.getNotificationBitmap(photoUri)
+                            val notificationName = if (
+                                isStealthMissedCall &&
+                                (name == phoneNumber || name == context.getString(R.string.unknown_caller))
+                            ) {
+                                context.getString(R.string.stealth_missed_call_unknown_caller)
+                            } else name
 
                             Handler(Looper.getMainLooper()).post {
                                 notificationManager.notify(
                                     phoneNumber.hashCode(),
-                                    buildNotification(context, name, phoneNumber, bitmap, newCount)
+                                    buildNotification(
+                                        context,
+                                        notificationName,
+                                        phoneNumber,
+                                        bitmap,
+                                        newCount,
+                                        isStealthMissedCall
+                                    )
                                 )
                             }
                         }
@@ -125,6 +157,7 @@ class MissedCallReceiver : BroadcastReceiver() {
             MISSED_CALL_CANCEL -> {
                 val canceledPhoneNumber = extras.getString("phoneNumber")
                 if (canceledPhoneNumber != null) {
+                    StealthCallTracker.clearRecentMissedNumber(canceledPhoneNumber)
                     // We reset the meter only for a specific number.
                     clearMissedCallCount(canceledPhoneNumber)
                     // We only delete notifications from this number.
@@ -155,14 +188,23 @@ class MissedCallReceiver : BroadcastReceiver() {
         }
     }
 
-    private fun createNotificationChannel(context: Context) {
+    private fun createNotificationChannel(context: Context, isStealthMissedCall: Boolean) {
         val notificationManager = context.notificationManager
-        val name = context.getString(R.string.missed_call_notifications_g)
+        val channelId = if (isStealthMissedCall) {
+            STEALTH_MISSED_CALL_CHANNEL_ID
+        } else {
+            MISSED_CALL_CHANNEL_ID
+        }
+        val name = if (isStealthMissedCall) {
+            context.getString(R.string.stealth_missed_call_channel)
+        } else {
+            context.getString(R.string.missed_call_notifications_g)
+        }
         val importance = NotificationManager.IMPORTANCE_HIGH
 
-        val existingChannel = notificationManager.getNotificationChannel("right_dialer_missed_call")
+        val existingChannel = notificationManager.getNotificationChannel(channelId)
         if (existingChannel == null) {
-            NotificationChannel("right_dialer_missed_call", name, importance).apply {
+            NotificationChannel(channelId, name, importance).apply {
                 setBypassDnd(false)
                 setSound(null, null)
                 enableVibration(false)
@@ -182,7 +224,14 @@ class MissedCallReceiver : BroadcastReceiver() {
         )
     }
 
-    private fun buildNotification(context: Context, name: String, phoneNumber: String, bitmap: Bitmap?, count: Int): Notification {
+    private fun buildNotification(
+        context: Context,
+        name: String,
+        phoneNumber: String,
+        bitmap: Bitmap?,
+        count: Int,
+        isStealthMissedCall: Boolean
+    ): Notification {
         val callBack = Intent(context, NotificationActivity::class.java).apply {
             action = MISSED_CALL_BACK
             putExtra(CURRENT_PHONE_NUMBER, phoneNumber)
@@ -208,8 +257,18 @@ class MissedCallReceiver : BroadcastReceiver() {
             context, phoneNumber.hashCode(), cancel, PendingIntent.FLAG_IMMUTABLE
         )
 
-        val builder =  NotificationCompat.Builder(context, "right_dialer_missed_call").apply {
-            if (count == 1) {
+        val channelId = if (isStealthMissedCall) {
+            STEALTH_MISSED_CALL_CHANNEL_ID
+        } else {
+            MISSED_CALL_CHANNEL_ID
+        }
+        val builder =  NotificationCompat.Builder(context, channelId).apply {
+            if (isStealthMissedCall) {
+                setContentTitle(context.getString(R.string.stealth_missed_call_title))
+                setContentText(context.getString(R.string.stealth_missed_call_text, name))
+                setLargeIcon(bitmap)
+                setStyle(getCallStyle(name, phoneNumber, context.getString(R.string.stealth_missed_call_title)))
+            } else if (count == 1) {
                 setContentTitle(context.getString(R.string.missed_call_g))
                 setContentText(name)
                 setLargeIcon(bitmap)
@@ -221,7 +280,8 @@ class MissedCallReceiver : BroadcastReceiver() {
                 setStyle(getCallStyle(name, phoneNumber,
                     context.resources.getQuantityString(R.plurals.missed_calls, count, count)))
             }
-            color = context.getProperPrimaryColor()
+            color = if (isStealthMissedCall) Color.RED else context.getProperPrimaryColor()
+            setColorized(isStealthMissedCall)
             setSmallIcon(R.drawable.ic_call_missed_vector)
             setAutoCancel(true)
             setGroup(MISSED_CALLS)
@@ -232,12 +292,14 @@ class MissedCallReceiver : BroadcastReceiver() {
 
             addAction(
                 R.drawable.ic_phone_vector,
-                context.getString(R.string.call_back_g),
+                context.getString(
+                    if (isStealthMissedCall) R.string.stealth_call_back else R.string.call_back_g
+                ),
                 callBackIntent
             )
             addAction(
                 R.drawable.ic_messages,
-                context.getString(R.string.message),
+                context.getString(if (isStealthMissedCall) R.string.stealth_message else R.string.message),
                 messageIntent
             )
         }
@@ -278,5 +340,6 @@ class MissedCallReceiver : BroadcastReceiver() {
             // Clearing system missed calls
             context.clearMissedCalls()
         }
+
     }
 }

@@ -4,9 +4,6 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import com.goodwy.dialer.activities.CallActivity
-import android.telephony.PhoneNumberUtils
-import android.net.Uri
-import com.goodwy.dialer.helpers.StealthBlockedNumbersRepository
 import com.goodwy.dialer.extensions.audioManager
 import com.goodwy.dialer.extensions.config
 import com.goodwy.dialer.helpers.ACCEPT_CALL
@@ -15,25 +12,37 @@ import com.goodwy.dialer.helpers.CallNotificationManager
 import com.goodwy.dialer.helpers.DECLINE_CALL
 import com.goodwy.dialer.helpers.MICROPHONE_CALL
 import com.goodwy.dialer.helpers.SPEAKER_CALL
+import com.goodwy.dialer.helpers.StealthCallPolicy
 
 class CallActionReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         when (intent.action) {
             DECLINE_CALL -> CallManager.reject()
             ACCEPT_CALL -> {
-                try {
-                    val primaryCall = CallManager.getPrimaryCall()
-                    val handle = primaryCall?.details?.handle?.toString()
-                    if (handle != null && handle.startsWith("tel:")) {
-                        val number = Uri.decode(handle).substringAfter("tel:")
-                        val normalized = try { PhoneNumberUtils.normalizeNumber(number) } catch (_: Exception) { number }
-                        val isStealth = StealthBlockedNumbersRepository.getStealthBlockedNumbers(context).any { try { PhoneNumberUtils.normalizeNumber(it) } catch (_: Exception) { it } == normalized }
-                        if (isStealth) return
-                    }
-                } catch (_: Exception) {
+                val currentCall = CallManager.getPrimaryCall()
+                if (
+                    currentCall != null &&
+                    (CallManager.isStealthCall(currentCall) ||
+                        StealthCallPolicy.isActiveStealthNumber(
+                            context,
+                            StealthCallPolicy.numberForCall(currentCall)
+                        ))
+                ) {
+                    return
                 }
 
-                if (!context.config.keepCallsInPopUp) context.startActivity(CallActivity.getStartIntent(context))
+                val requiresAuthentication =
+                    currentCall != null &&
+                        StealthCallPolicy.requiresIncomingAuthentication(context, currentCall)
+                if (!context.config.keepCallsInPopUp || requiresAuthentication) {
+                    val callActivityIntent = CallActivity.getStartIntent(context)
+                    if (requiresAuthentication) {
+                        callActivityIntent.putExtra(CallActivity.EXTRA_AUTHENTICATE_ON_OPEN, true)
+                    }
+                    context.startActivity(callActivityIntent)
+                }
+                if (requiresAuthentication) return
+
                 CallManager.accept()
                 if (context.config.keepCallsInPopUp && context.config.turnOnSpeakerInPopup) {
                     CallManager.toggleSpeakerRoute(true)

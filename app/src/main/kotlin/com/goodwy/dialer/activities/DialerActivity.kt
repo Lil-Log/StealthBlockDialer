@@ -17,10 +17,14 @@ import com.goodwy.dialer.R
 import com.goodwy.dialer.extensions.config
 import com.goodwy.dialer.extensions.getHandleToUse
 import com.goodwy.dialer.helpers.SHOW_RECENT_CALLS_ON_DIALPAD
+import com.goodwy.commons.helpers.ensureBackgroundThread
+import com.goodwy.dialer.helpers.CallAuthenticator
+import com.goodwy.dialer.helpers.StealthCallPolicy
 import androidx.core.net.toUri
 
 class DialerActivity : SimpleActivity() {
     private var callNumber: Uri? = null
+    private var outgoingAuthCheckInProgress = false
 
     @SuppressLint("SourceLockedOrientationActivity")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -56,12 +60,50 @@ class DialerActivity : SimpleActivity() {
     @SuppressLint("MissingPermission")
     private fun initOutgoingCall() {
         try {
-            if (isNumberBlocked(callNumber.toString().replace("tel:", ""), getBlockedNumbers())) {
+            val number = callNumber?.schemeSpecificPart.orEmpty()
+            if (isNumberBlocked(number, getBlockedNumbers())) {
                 toast(R.string.calling_blocked_number)
                 finish()
                 return
             }
 
+            if (outgoingAuthCheckInProgress) return
+            outgoingAuthCheckInProgress = true
+            ensureBackgroundThread {
+                try {
+                    val requiresAuthentication =
+                        StealthCallPolicy.requiresOutgoingAuthentication(this, number)
+                    runOnUiThread {
+                        if (isFinishing) return@runOnUiThread
+                        outgoingAuthCheckInProgress = false
+                        if (requiresAuthentication) {
+                            CallAuthenticator.authenticate(
+                                this,
+                                getString(R.string.call_authentication_outgoing),
+                                onSuccess = { placeOutgoingCall() },
+                                onCancelled = { finish() }
+                            )
+                        } else {
+                            placeOutgoingCall()
+                        }
+                    }
+                } catch (e: Exception) {
+                    runOnUiThread {
+                        config.lastError = "DialerActivity: $e"
+                        showErrorToast(e)
+                        finish()
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            showErrorToast(e)
+            finish()
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun placeOutgoingCall() {
+        try {
             getHandleToUse(intent, callNumber.toString()) { handle ->
                 if (handle != null) {
                     Bundle().apply {
@@ -82,6 +124,10 @@ class DialerActivity : SimpleActivity() {
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, resultData: Intent?) {
         super.onActivityResult(requestCode, resultCode, resultData)
+        if (CallAuthenticator.onActivityResult(this, requestCode, resultCode)) {
+            if (resultCode != RESULT_OK) finish()
+            return
+        }
         if (requestCode == REQUEST_CODE_SET_DEFAULT_DIALER) {
             if (!isDefaultDialer()) {
                 try {
