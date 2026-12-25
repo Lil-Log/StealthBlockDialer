@@ -283,6 +283,12 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".activities.OutgoingCallAuthActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:theme="@style/Theme.Transparent" />
+
         <service
             android:name=".services.CallService"
             android:directBootAware="true"
@@ -304,6 +310,15 @@
             android:permission="android.permission.BIND_SCREENING_SERVICE">
             <intent-filter>
                 <action android:name="android.telecom.CallScreeningService" />
+            </intent-filter>
+        </service>
+
+        <service
+            android:name=".services.StealthCallRedirectionService"
+            android:exported="true"
+            android:permission="android.permission.BIND_CALL_REDIRECTION_SERVICE">
+            <intent-filter>
+                <action android:name="android.telecom.CallRedirectionService" />
             </intent-filter>
         </service>
 
@@ -340,6 +355,16 @@
             <intent-filter>
                 <action android:name="android.telecom.action.SHOW_MISSED_CALLS_NOTIFICATION" />
                 <action android:name="com.goodwy.phone.action.MISSED_CALL_CANCEL" />
+            </intent-filter>
+        </receiver>
+
+        <receiver
+            android:name=".receivers.StealthMissedCallReminderReceiver"
+            android:enabled="true"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.goodwy.dialer.action.STEALTH_MISSED_REMINDER" />
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
             </intent-filter>
         </receiver>
 

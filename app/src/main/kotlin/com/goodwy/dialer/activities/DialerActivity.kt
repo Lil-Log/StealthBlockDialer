@@ -3,6 +3,7 @@ package com.goodwy.dialer.activities
 import android.annotation.SuppressLint
 import android.content.Intent
 import android.content.pm.ActivityInfo
+import android.app.role.RoleManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -25,6 +26,7 @@ import androidx.core.net.toUri
 class DialerActivity : SimpleActivity() {
     private var callNumber: Uri? = null
     private var outgoingAuthCheckInProgress = false
+    private var outgoingAuthenticationSucceeded = false
 
     @SuppressLint("SourceLockedOrientationActivity")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -80,7 +82,10 @@ class DialerActivity : SimpleActivity() {
                             CallAuthenticator.authenticate(
                                 this,
                                 getString(R.string.call_authentication_outgoing),
-                                onSuccess = { placeOutgoingCall() },
+                                onSuccess = {
+                                    outgoingAuthenticationSucceeded = true
+                                    placeOutgoingCall()
+                                },
                                 onCancelled = { finish() }
                             )
                         } else {
@@ -106,6 +111,17 @@ class DialerActivity : SimpleActivity() {
         try {
             getHandleToUse(intent, callNumber.toString()) { handle ->
                 if (handle != null) {
+                    if (
+                        outgoingAuthenticationSucceeded &&
+                        Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                        getSystemService(RoleManager::class.java)
+                            .isRoleHeld(RoleManager.ROLE_CALL_REDIRECTION)
+                    ) {
+                        StealthCallPolicy.authorizeOutgoingCallOnce(
+                            this,
+                            callNumber?.schemeSpecificPart
+                        )
+                    }
                     Bundle().apply {
                         putParcelable(TelecomManager.EXTRA_PHONE_ACCOUNT_HANDLE, handle)
                         putBoolean(TelecomManager.EXTRA_START_CALL_WITH_VIDEO_STATE, false)
@@ -116,6 +132,12 @@ class DialerActivity : SimpleActivity() {
                 finish()
             }
         } catch (e: Exception) {
+            if (outgoingAuthenticationSucceeded) {
+                StealthCallPolicy.consumeOutgoingCallAuthorization(
+                    this,
+                    callNumber?.schemeSpecificPart
+                )
+            }
             showErrorToast(e)
             finish()
         }

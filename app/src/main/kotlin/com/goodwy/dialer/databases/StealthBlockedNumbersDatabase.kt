@@ -10,6 +10,8 @@ import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Entity(tableName = "stealth_blocked_numbers")
 data class StealthBlockedNumber(
@@ -42,6 +44,26 @@ data class StealthBlockedNumber(
     }
 }
 
+@Entity(tableName = "stealth_blocked_schedules")
+data class StealthBlockedSchedule(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val number: String,
+    val dayOfWeek: Int,
+    val startMinute: Int,
+    val endMinute: Int
+)
+
+data class StealthBlockedNumberEntry(
+    val number: StealthBlockedNumber,
+    val schedules: List<StealthBlockedSchedule>
+)
+
+data class StealthScheduleRange(
+    val daysOfWeekMask: Int,
+    val startMinute: Int,
+    val endMinute: Int
+)
+
 @Dao
 interface StealthBlockedNumberDao {
     @Query("SELECT * FROM stealth_blocked_numbers ORDER BY number")
@@ -57,11 +79,61 @@ interface StealthBlockedNumberDao {
     fun delete(number: String)
 }
 
-@Database(entities = [StealthBlockedNumber::class], version = 1, exportSchema = true)
+@Dao
+interface StealthBlockedScheduleDao {
+    @Query("SELECT * FROM stealth_blocked_schedules WHERE number = :number ORDER BY dayOfWeek, startMinute")
+    fun getForNumber(number: String): List<StealthBlockedSchedule>
+
+    @Query("SELECT * FROM stealth_blocked_schedules ORDER BY number, dayOfWeek, startMinute")
+    fun getAll(): List<StealthBlockedSchedule>
+
+    @Query("DELETE FROM stealth_blocked_schedules WHERE number = :number")
+    fun deleteForNumber(number: String)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    fun insertAll(schedules: List<StealthBlockedSchedule>)
+}
+
+@Database(
+    entities = [StealthBlockedNumber::class, StealthBlockedSchedule::class],
+    version = 2,
+    exportSchema = true
+)
 abstract class StealthBlockedNumbersDatabase : RoomDatabase() {
     abstract fun stealthBlockedNumberDao(): StealthBlockedNumberDao
+    abstract fun stealthBlockedScheduleDao(): StealthBlockedScheduleDao
 
     companion object {
+        private val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(database: SupportSQLiteDatabase) {
+                database.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `stealth_blocked_schedules` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `number` TEXT NOT NULL,
+                        `dayOfWeek` INTEGER NOT NULL,
+                        `startMinute` INTEGER NOT NULL,
+                        `endMinute` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                database.execSQL(
+                    """
+                    INSERT INTO `stealth_blocked_schedules`
+                        (`number`, `dayOfWeek`, `startMinute`, `endMinute`)
+                    SELECT numbers.`number`, days.`dayOfWeek`, numbers.`startMinute`, numbers.`endMinute`
+                    FROM `stealth_blocked_numbers` AS numbers
+                    JOIN (
+                        SELECT 1 AS `dayOfWeek` UNION ALL SELECT 2 UNION ALL SELECT 3
+                        UNION ALL SELECT 4 UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7
+                    ) AS days
+                    WHERE numbers.`scheduleEnabled` = 1
+                        AND (numbers.`daysOfWeekMask` & (1 << (days.`dayOfWeek` - 1))) != 0
+                    """.trimIndent()
+                )
+            }
+        }
+
         @Volatile
         private var instance: StealthBlockedNumbersDatabase? = null
 
@@ -71,7 +143,7 @@ abstract class StealthBlockedNumbersDatabase : RoomDatabase() {
                     context.applicationContext,
                     StealthBlockedNumbersDatabase::class.java,
                     "stealth_blocked_numbers.db"
-                ).build().also { instance = it }
+                ).addMigrations(MIGRATION_1_2).build().also { instance = it }
             }
     }
 }

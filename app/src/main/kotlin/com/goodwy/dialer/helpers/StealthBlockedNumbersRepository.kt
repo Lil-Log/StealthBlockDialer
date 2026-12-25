@@ -3,7 +3,10 @@ package com.goodwy.dialer.helpers
 import android.content.Context
 import android.telephony.PhoneNumberUtils
 import com.goodwy.dialer.databases.StealthBlockedNumber
+import com.goodwy.dialer.databases.StealthBlockedNumberEntry
+import com.goodwy.dialer.databases.StealthBlockedSchedule
 import com.goodwy.dialer.databases.StealthBlockedNumbersDatabase
+import com.goodwy.dialer.databases.StealthScheduleRange
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import java.util.Calendar
@@ -61,6 +64,16 @@ object StealthBlockedNumbersRepository {
             database.stealthBlockedNumberDao().getAll()
         }
 
+    fun getStealthBlockedNumbersWithSchedules(context: Context): List<StealthBlockedNumberEntry> =
+        read(context) { database ->
+            val schedulesByNumber = database.stealthBlockedScheduleDao()
+                .getAll()
+                .groupBy { it.number }
+            database.stealthBlockedNumberDao().getAll().map { number ->
+                StealthBlockedNumberEntry(number, schedulesByNumber[number.number].orEmpty())
+            }
+        }
+
     fun isRegistered(context: Context, number: String): Boolean {
         val normalized = normalize(number)
         if (normalized.isBlank()) return false
@@ -73,12 +86,30 @@ object StealthBlockedNumbersRepository {
         val normalized = normalize(number)
         if (normalized.isBlank()) return false
         return read(context) { database ->
-            val entry = database.stealthBlockedNumberDao().get(normalized) ?: return@read false
+            val numberEntry = database.stealthBlockedNumberDao().get(normalized) ?: return@read false
+            if (!numberEntry.scheduleEnabled) return@read true
+            val schedules = database.stealthBlockedScheduleDao().getForNumber(normalized)
+            if (schedules.isEmpty()) return@read true
+
             val calendar = Calendar.getInstance().apply { timeInMillis = timeMillis }
-            entry.isActiveAt(
-                dayOfWeek = calendar.get(Calendar.DAY_OF_WEEK),
-                minuteOfDay = calendar.get(Calendar.HOUR_OF_DAY) * 60 + calendar.get(Calendar.MINUTE)
-            )
+            val dayOfWeek = calendar.get(Calendar.DAY_OF_WEEK)
+            val minuteOfDay =
+                calendar.get(Calendar.HOUR_OF_DAY) * 60 + calendar.get(Calendar.MINUTE)
+            schedules.any { schedule ->
+                val nextDay = schedule.dayOfWeek % Calendar.SATURDAY + 1
+                when {
+                    schedule.startMinute == schedule.endMinute ->
+                        dayOfWeek == schedule.dayOfWeek
+                    schedule.startMinute < schedule.endMinute ->
+                        dayOfWeek == schedule.dayOfWeek &&
+                            minuteOfDay in schedule.startMinute..schedule.endMinute
+                    dayOfWeek == schedule.dayOfWeek ->
+                        minuteOfDay >= schedule.startMinute
+                    dayOfWeek == nextDay ->
+                        minuteOfDay <= schedule.endMinute
+                    else -> false
+                }
+            }
         }
     }
 
@@ -98,19 +129,58 @@ object StealthBlockedNumbersRepository {
         startMinute: Int,
         endMinute: Int
     ) {
+        val ranges = if (scheduleEnabled) {
+            listOf(StealthScheduleRange(daysOfWeekMask, startMinute, endMinute))
+        } else {
+            emptyList()
+        }
+        updateScheduleRanges(context, number, ranges)
+    }
+
+    fun updateScheduleRanges(
+        context: Context,
+        number: String,
+        ranges: List<StealthScheduleRange>
+    ) {
         val normalized = normalize(number)
         if (normalized.isBlank()) return
         withDatabase(context) { database ->
-            val existing = database.stealthBlockedNumberDao().get(normalized)
-                ?: return@withDatabase
-            database.stealthBlockedNumberDao().insertOrReplace(
-                existing.copy(
-                    scheduleEnabled = scheduleEnabled,
-                    daysOfWeekMask = daysOfWeekMask,
-                    startMinute = startMinute,
-                    endMinute = endMinute
+            val dao = database.stealthBlockedNumberDao()
+            val existing = dao.get(normalized) ?: return@withDatabase
+            val schedules = ranges.flatMap { range ->
+                (Calendar.SUNDAY..Calendar.SATURDAY).mapNotNull { dayOfWeek ->
+                    val dayBit = 1 shl (dayOfWeek - 1)
+                    if (range.daysOfWeekMask and dayBit == 0) {
+                        null
+                    } else {
+                        StealthBlockedSchedule(
+                            number = normalized,
+                            dayOfWeek = dayOfWeek,
+                            startMinute = range.startMinute,
+                            endMinute = range.endMinute
+                        )
+                    }
+                }
+            }.distinctBy { listOf(it.dayOfWeek, it.startMinute, it.endMinute) }
+            val combinedDaysMask = schedules.fold(0) { mask, schedule ->
+                mask or (1 shl (schedule.dayOfWeek - 1))
+            }
+            val firstSchedule = schedules.firstOrNull()
+            database.runInTransaction {
+                dao.insertOrReplace(
+                    existing.copy(
+                        scheduleEnabled = schedules.isNotEmpty(),
+                        daysOfWeekMask = combinedDaysMask.takeIf { it != 0 }
+                            ?: StealthBlockedNumber.ALL_DAYS_MASK,
+                        startMinute = firstSchedule?.startMinute ?: 0,
+                        endMinute = firstSchedule?.endMinute ?: StealthBlockedNumber.MINUTES_PER_DAY - 1
+                    )
                 )
-            )
+                database.stealthBlockedScheduleDao().apply {
+                    deleteForNumber(normalized)
+                    if (schedules.isNotEmpty()) insertAll(schedules)
+                }
+            }
         }
     }
 
@@ -118,7 +188,10 @@ object StealthBlockedNumbersRepository {
         val normalized = normalize(number)
         if (normalized.isBlank()) return
         withDatabase(context) { database ->
-            database.stealthBlockedNumberDao().delete(normalized)
+            database.runInTransaction {
+                database.stealthBlockedScheduleDao().deleteForNumber(normalized)
+                database.stealthBlockedNumberDao().delete(normalized)
+            }
         }
     }
 }

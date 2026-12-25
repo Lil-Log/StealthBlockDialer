@@ -117,6 +117,17 @@
     <string name="stealth_schedule_always_hint">요일이나 시간을 지정하지 않으면 매일 하루 종일 차단합니다.</string>
     <string name="stealth_schedule_equal_times_hint">시작 시각과 종료 시각이 같으면 선택한 요일 전체를 차단합니다.</string>
     <string name="stealth_schedule_days_required">적용할 요일을 하나 이상 선택해 주세요</string>
+    <string name="stealth_schedule_add_range">시간 구간 추가</string>
+    <string name="stealth_schedule_remove_range">구간 삭제</string>
+    <string name="external_call_protection_enable">외부 앱 발신 보호 켜기</string>
+    <string name="external_call_protection_enabled">외부 앱 발신 보호가 켜져 있습니다</string>
+    <string name="external_call_protection_unavailable">이 Android 버전에서는 외부 앱 발신 보호를 사용할 수 없습니다</string>
+    <string name="external_call_protection_notification_permission">인증 요청을 표시하려면 알림 권한이 필요합니다</string>
+    <string name="external_call_auth_channel">외부 발신 인증</string>
+    <string name="external_call_auth_title">발신 인증 필요</string>
+    <string name="external_call_auth_message">%1$s로 전화하려면 눌러서 인증해 주세요</string>
+    <string name="external_call_auth_waiting">인증이 끝나면 전화가 연결됩니다</string>
+    <string name="external_call_auth_failed">인증 후 전화를 시작하지 못했습니다</string>
     <string name="stealth_database_error">스텔스 차단 설정을 불러오거나 저장하지 못했습니다</string>
     <string name="stealth_day_sunday">일</string>
     <string name="stealth_day_monday">월</string>

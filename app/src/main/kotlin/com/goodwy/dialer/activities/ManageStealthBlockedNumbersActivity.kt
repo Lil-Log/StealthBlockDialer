@@ -1,8 +1,15 @@
 package com.goodwy.dialer.activities
 
 import android.app.TimePickerDialog
+import android.Manifest
+import android.app.role.RoleManager
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Typeface
+import android.net.Uri
 import android.os.Bundle
+import android.os.Build
+import android.provider.ContactsContract
 import android.telephony.PhoneNumberUtils
 import android.util.Log
 import android.view.Gravity
@@ -16,20 +23,26 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
+import androidx.core.content.ContextCompat
 import com.goodwy.commons.activities.BaseSimpleActivity
 import com.goodwy.commons.helpers.APP_ICON_IDS
 import com.goodwy.commons.helpers.APP_LAUNCHER_NAME
 import com.goodwy.commons.helpers.ensureBackgroundThread
 import com.goodwy.commons.extensions.getProperTextColor
 import com.goodwy.dialer.R
-import com.goodwy.dialer.databases.StealthBlockedNumber
+import com.goodwy.dialer.databases.StealthBlockedNumberEntry
+import com.goodwy.dialer.databases.StealthBlockedSchedule
+import com.goodwy.dialer.databases.StealthScheduleRange
 import com.goodwy.dialer.helpers.StealthBlockedNumbersRepository
 
 class ManageStealthBlockedNumbersActivity : BaseSimpleActivity() {
     private lateinit var numberInput: EditText
     private lateinit var errorLabel: TextView
     private lateinit var numbersContainer: LinearLayout
-    private var numbers: List<StealthBlockedNumber> = emptyList()
+    private lateinit var externalCallProtectionButton: Button
+    private var numbers: List<StealthBlockedNumberEntry> = emptyList()
+    private var contactNames = emptyMap<String, String>()
+    private var waitingForNotificationPermission = false
 
     override fun getAppIconIDs() = intent.getIntegerArrayListExtra(APP_ICON_IDS) ?: ArrayList()
 
@@ -41,6 +54,7 @@ class ManageStealthBlockedNumbersActivity : BaseSimpleActivity() {
         super.onCreate(savedInstanceState)
         setContentView(createContentView())
         refreshNumbers()
+        requestContactPermissionIfNeeded()
     }
 
     private fun createContentView(): View {
@@ -84,6 +98,10 @@ class ManageStealthBlockedNumbersActivity : BaseSimpleActivity() {
             visibility = View.GONE
         }
         content.addView(errorLabel, matchWidthWrapHeight())
+        externalCallProtectionButton = Button(this).apply {
+            setOnClickListener { requestCallRedirectionRole() }
+        }
+        content.addView(externalCallProtectionButton, matchWidthWrapHeight())
 
         content.addView(
             TextView(this).apply {
@@ -102,11 +120,69 @@ class ManageStealthBlockedNumbersActivity : BaseSimpleActivity() {
         return scrollView
     }
 
+    override fun onResume() {
+        super.onResume()
+        if (::externalCallProtectionButton.isInitialized) {
+            updateExternalCallProtectionButton()
+        }
+    }
+
+    private fun updateExternalCallProtectionButton() {
+        val isEnabled = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+            getSystemService(RoleManager::class.java).isRoleHeld(RoleManager.ROLE_CALL_REDIRECTION)
+        externalCallProtectionButton.text = getString(
+            if (isEnabled) R.string.external_call_protection_enabled
+            else R.string.external_call_protection_enable
+        )
+    }
+
+    private fun requestCallRedirectionRole() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            Toast.makeText(this, R.string.external_call_protection_unavailable, Toast.LENGTH_LONG).show()
+            return
+        }
+        if (
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            waitingForNotificationPermission = true
+            requestPermissions(
+                arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                NOTIFICATION_PERMISSION_REQUEST
+            )
+            return
+        }
+        launchCallRedirectionRoleRequest()
+    }
+
+    private fun launchCallRedirectionRoleRequest() {
+        val roleManager = getSystemService(RoleManager::class.java)
+        if (!roleManager.isRoleAvailable(RoleManager.ROLE_CALL_REDIRECTION)) {
+            Toast.makeText(this, R.string.external_call_protection_unavailable, Toast.LENGTH_LONG).show()
+        } else if (roleManager.isRoleHeld(RoleManager.ROLE_CALL_REDIRECTION)) {
+            Toast.makeText(this, R.string.external_call_protection_enabled, Toast.LENGTH_SHORT).show()
+        } else {
+            startActivityForResult(
+                roleManager.createRequestRoleIntent(RoleManager.ROLE_CALL_REDIRECTION),
+                CALL_REDIRECTION_ROLE_REQUEST
+            )
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == CALL_REDIRECTION_ROLE_REQUEST) {
+            updateExternalCallProtectionButton()
+        }
+    }
+
     private fun addNumber() {
         val normalized = PhoneNumberUtils.normalizeNumber(numberInput.text.toString().trim())
         when {
             normalized.isBlank() -> showError(R.string.stealth_blocked_number_invalid)
-            numbers.any { it.number == normalized } -> showError(R.string.stealth_blocked_number_duplicate)
+            numbers.any { it.number.number == normalized } -> showError(R.string.stealth_blocked_number_duplicate)
             else -> {
                 errorLabel.visibility = View.GONE
                 persist {
@@ -129,9 +205,17 @@ class ManageStealthBlockedNumbersActivity : BaseSimpleActivity() {
         ensureBackgroundThread {
             try {
                 val latestNumbers =
-                    StealthBlockedNumbersRepository.getStealthBlockedNumberEntries(this)
+                    StealthBlockedNumbersRepository.getStealthBlockedNumbersWithSchedules(this)
+                val latestNames = if (hasContactsPermission()) {
+                    latestNumbers.mapNotNull { entry ->
+                        lookupContactName(entry.number.number)?.let { entry.number.number to it }
+                    }.toMap()
+                } else {
+                    emptyMap()
+                }
                 runOnUiThread {
                     numbers = latestNumbers
+                    contactNames = latestNames
                     renderNumbers()
                 }
             } catch (exception: Exception) {
@@ -154,7 +238,7 @@ class ManageStealthBlockedNumbersActivity : BaseSimpleActivity() {
             return
         }
 
-        numbers.forEachIndexed { index, number ->
+        numbers.forEachIndexed { index, entry ->
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 setPadding(0, dp(8), 0, dp(8))
@@ -165,7 +249,8 @@ class ManageStealthBlockedNumbersActivity : BaseSimpleActivity() {
             }
             actions.addView(
                 TextView(this).apply {
-                    text = number.number
+                    val number = entry.number.number
+                    text = contactNames[number]?.let { "$it ($number)" } ?: number
                     textSize = 17f
                     setTextColor(getProperTextColor())
                 },
@@ -173,17 +258,17 @@ class ManageStealthBlockedNumbersActivity : BaseSimpleActivity() {
             )
             actions.addView(Button(this).apply {
                 text = getString(R.string.stealth_schedule_configure)
-                setOnClickListener { showScheduleDialog(number) }
+                setOnClickListener { showScheduleDialog(entry) }
             }, wrapContentWrapHeight())
             actions.addView(Button(this).apply {
                 text = getString(R.string.stealth_delete_button)
                 contentDescription = getString(R.string.remove_stealth_blocked_number)
-                setOnClickListener { removeNumber(number.number) }
+                setOnClickListener { removeNumber(entry.number.number) }
             }, wrapContentWrapHeight())
             row.addView(actions, matchWidthWrapHeight())
             row.addView(
                 TextView(this).apply {
-                    text = getScheduleSummary(number)
+                    text = getScheduleSummary(entry.schedules)
                     textSize = 14f
                     setTextColor(getProperTextColor())
                 },
@@ -199,96 +284,135 @@ class ManageStealthBlockedNumbersActivity : BaseSimpleActivity() {
         }
     }
 
-    private fun getScheduleSummary(number: StealthBlockedNumber): String {
-        if (!number.scheduleEnabled) return getString(R.string.stealth_schedule_always)
-        val dayNames = listOf(
-            R.string.stealth_day_sunday,
-            R.string.stealth_day_monday,
-            R.string.stealth_day_tuesday,
-            R.string.stealth_day_wednesday,
-            R.string.stealth_day_thursday,
-            R.string.stealth_day_friday,
-            R.string.stealth_day_saturday
+    private fun getScheduleSummary(schedules: List<StealthBlockedSchedule>): String {
+        if (schedules.isEmpty()) return getString(R.string.stealth_schedule_always)
+        val dayNames = mapOf(
+            java.util.Calendar.SUNDAY to R.string.stealth_day_sunday,
+            java.util.Calendar.MONDAY to R.string.stealth_day_monday,
+            java.util.Calendar.TUESDAY to R.string.stealth_day_tuesday,
+            java.util.Calendar.WEDNESDAY to R.string.stealth_day_wednesday,
+            java.util.Calendar.THURSDAY to R.string.stealth_day_thursday,
+            java.util.Calendar.FRIDAY to R.string.stealth_day_friday,
+            java.util.Calendar.SATURDAY to R.string.stealth_day_saturday
         )
-        val selectedDays = dayNames.mapIndexedNotNull { index, resource ->
-            if (number.daysOfWeekMask and (1 shl index) != 0) getString(resource) else null
-        }.joinToString(", ")
-        return getString(
-            R.string.stealth_schedule_summary,
-            selectedDays,
-            formatTime(number.startMinute),
-            formatTime(number.endMinute)
-        )
+        return schedules.groupBy { it.startMinute to it.endMinute }
+            .entries
+            .joinToString(" · ") { (range, daySchedules) ->
+                val days = daySchedules.map { getString(dayNames.getValue(it.dayOfWeek)) }
+                    .joinToString(", ")
+                getString(
+                    R.string.stealth_schedule_summary,
+                    days,
+                    formatTime(range.first),
+                    formatTime(range.second)
+                )
+            }
     }
 
-    private fun showScheduleDialog(number: StealthBlockedNumber) {
+    private fun showScheduleDialog(entry: StealthBlockedNumberEntry) {
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), 0, dp(20), 0)
         }
+        val scrollView = ScrollView(this).apply {
+            isFillViewport = true
+            addView(content)
+        }
         val enabled = CheckBox(this).apply {
             text = getString(R.string.stealth_schedule_enable)
-            isChecked = number.scheduleEnabled
+            isChecked = entry.number.scheduleEnabled
         }
         content.addView(enabled, matchWidthWrapHeight())
-
-        val dayChecks = mutableListOf<CheckBox>()
-        val dayGrid = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val dayResources = listOf(
-            R.string.stealth_day_sunday,
-            R.string.stealth_day_monday,
-            R.string.stealth_day_tuesday,
-            R.string.stealth_day_wednesday,
-            R.string.stealth_day_thursday,
-            R.string.stealth_day_friday,
-            R.string.stealth_day_saturday
+        val scheduleControls = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        content.addView(scheduleControls, matchWidthWrapHeight())
+        val rangeContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        scheduleControls.addView(rangeContainer, matchWidthWrapHeight())
+        val editors = mutableListOf<ScheduleEditor>()
+        val dayResources = linkedMapOf(
+            java.util.Calendar.MONDAY to R.string.stealth_day_monday,
+            java.util.Calendar.TUESDAY to R.string.stealth_day_tuesday,
+            java.util.Calendar.WEDNESDAY to R.string.stealth_day_wednesday,
+            java.util.Calendar.THURSDAY to R.string.stealth_day_thursday,
+            java.util.Calendar.FRIDAY to R.string.stealth_day_friday,
+            java.util.Calendar.SATURDAY to R.string.stealth_day_saturday,
+            java.util.Calendar.SUNDAY to R.string.stealth_day_sunday
         )
-        dayResources.chunked(4).forEachIndexed { rowIndex, resources ->
-            val dayRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-            resources.forEachIndexed { columnIndex, resource ->
-                val dayIndex = rowIndex * 4 + columnIndex
-                val checkBox = CheckBox(this).apply {
-                    text = getString(resource)
-                    isChecked = if (number.scheduleEnabled) {
-                        number.daysOfWeekMask and (1 shl dayIndex) != 0
-                    } else {
-                        true
+
+        fun addEditor(range: StealthScheduleRange?) {
+            val editor = ScheduleEditor(
+                startMinute = range?.startMinute ?: 9 * 60,
+                endMinute = range?.endMinute ?: 17 * 60,
+                days = dayResources.mapValues { (day, _) ->
+                    val bit = 1 shl (day - 1)
+                    CheckBox(this).apply {
+                        text = getString(dayResources.getValue(day))
+                        isChecked = range?.let { it.daysOfWeekMask and bit != 0 } ?: false
                     }
                 }
-                dayChecks.add(checkBox)
-                dayRow.addView(checkBox, LinearLayout.LayoutParams(0, wrapContent, 1f))
+            )
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(0, dp(8), 0, dp(8))
             }
-            dayGrid.addView(dayRow, matchWidthWrapHeight())
+            dayResources.keys.toList().chunked(4).forEach { dayChunk ->
+                val dayRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                dayChunk.forEach { day ->
+                    dayRow.addView(editor.days.getValue(day), LinearLayout.LayoutParams(0, wrapContent, 1f))
+                }
+                row.addView(dayRow, matchWidthWrapHeight())
+            }
+            val timeRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            editor.startButton = Button(this).apply {
+                setOnClickListener {
+                    showTimePicker(editor.startMinute) {
+                        editor.startMinute = it
+                        editor.updateTimeLabels()
+                    }
+                }
+            }
+            editor.endButton = Button(this).apply {
+                setOnClickListener {
+                    showTimePicker(editor.endMinute) {
+                        editor.endMinute = it
+                        editor.updateTimeLabels()
+                    }
+                }
+            }
+            val removeButton = Button(this).apply {
+                text = getString(R.string.stealth_schedule_remove_range)
+                setOnClickListener {
+                    rangeContainer.removeView(row)
+                    editors.remove(editor)
+                }
+            }
+            editor.updateTimeLabels()
+            timeRow.addView(editor.startButton, LinearLayout.LayoutParams(0, wrapContent, 1f))
+            timeRow.addView(editor.endButton, LinearLayout.LayoutParams(0, wrapContent, 1f))
+            timeRow.addView(removeButton, wrapContentWrapHeight())
+            row.addView(timeRow, matchWidthWrapHeight())
+            rangeContainer.addView(row, matchWidthWrapHeight())
+            editors.add(editor)
         }
-        content.addView(dayGrid, matchWidthWrapHeight())
 
-        var startMinute = number.startMinute
-        var endMinute = number.endMinute
-        val timeRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-        }
-        val startButton = Button(this).apply {
-            setOnClickListener {
-                showTimePicker(startMinute) {
-                    startMinute = it
-                    text = "${getString(R.string.stealth_schedule_start)} ${formatTime(it)}"
-                }
+        val ranges = entry.schedules.groupBy { it.startMinute to it.endMinute }
+            .map { (times, schedules) ->
+                StealthScheduleRange(
+                    daysOfWeekMask = schedules.fold(0) { mask, schedule ->
+                        mask or (1 shl (schedule.dayOfWeek - 1))
+                    },
+                    startMinute = times.first,
+                    endMinute = times.second
+                )
             }
-        }
-        val endButton = Button(this).apply {
-            setOnClickListener {
-                showTimePicker(endMinute) {
-                    endMinute = it
-                    text = "${getString(R.string.stealth_schedule_end)} ${formatTime(it)}"
-                }
-            }
-        }
-        startButton.text = "${getString(R.string.stealth_schedule_start)} ${formatTime(startMinute)}"
-        endButton.text = "${getString(R.string.stealth_schedule_end)} ${formatTime(endMinute)}"
-        timeRow.addView(startButton, LinearLayout.LayoutParams(0, wrapContent, 1f))
-        timeRow.addView(endButton, LinearLayout.LayoutParams(0, wrapContent, 1f))
-        content.addView(timeRow, matchWidthWrapHeight())
-        content.addView(
+        ranges.forEach(::addEditor)
+        if (ranges.isEmpty()) addEditor(null)
+        scheduleControls.addView(Button(this).apply {
+            text = getString(R.string.stealth_schedule_add_range)
+            setOnClickListener { addEditor(null) }
+        }, wrapContentWrapHeight())
+        scheduleControls.addView(
             TextView(this).apply {
                 text = getString(R.string.stealth_schedule_overnight_hint)
                 setTextColor(getProperTextColor())
@@ -296,7 +420,7 @@ class ManageStealthBlockedNumbersActivity : BaseSimpleActivity() {
             },
             matchWidthWrapHeight()
         )
-        content.addView(
+        scheduleControls.addView(
             TextView(this).apply {
                 text = getString(R.string.stealth_schedule_always_hint)
                 setTextColor(getProperTextColor())
@@ -304,7 +428,7 @@ class ManageStealthBlockedNumbersActivity : BaseSimpleActivity() {
             },
             matchWidthWrapHeight()
         )
-        content.addView(
+        scheduleControls.addView(
             TextView(this).apply {
                 text = getString(R.string.stealth_schedule_equal_times_hint)
                 setTextColor(getProperTextColor())
@@ -315,35 +439,44 @@ class ManageStealthBlockedNumbersActivity : BaseSimpleActivity() {
 
         fun updateVisibility() {
             val visibility = if (enabled.isChecked) View.VISIBLE else View.GONE
-            dayGrid.visibility = visibility
-            timeRow.visibility = visibility
+            scheduleControls.visibility = visibility
         }
         enabled.setOnCheckedChangeListener { _, _ -> updateVisibility() }
         updateVisibility()
 
         val dialog = AlertDialog.Builder(this)
             .setTitle(R.string.stealth_schedule_title)
-            .setView(content)
+            .setView(scrollView)
             .setPositiveButton(R.string.stealth_schedule_save, null)
             .setNegativeButton(R.string.stealth_schedule_cancel, null)
             .create()
         dialog.setOnShowListener {
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-                if (enabled.isChecked && dayChecks.none { it.isChecked }) {
+                if (enabled.isChecked && editors.isEmpty()) {
                     Toast.makeText(this, R.string.stealth_schedule_days_required, Toast.LENGTH_SHORT).show()
                     return@setOnClickListener
                 }
-                val dayMask = dayChecks.mapIndexedNotNull { index, checkBox ->
-                    if (checkBox.isChecked) 1 shl index else null
-                }.sum()
+                if (enabled.isChecked && editors.any { editor -> editor.days.values.none { it.isChecked } }) {
+                    Toast.makeText(this, R.string.stealth_schedule_days_required, Toast.LENGTH_SHORT).show()
+                    return@setOnClickListener
+                }
+                val scheduleRanges = if (enabled.isChecked) {
+                    editors.map { editor ->
+                        StealthScheduleRange(
+                            daysOfWeekMask = editor.days.filterValues { it.isChecked }.keys
+                                .fold(0) { mask, day -> mask or (1 shl (day - 1)) },
+                            startMinute = editor.startMinute,
+                            endMinute = editor.endMinute
+                        )
+                    }
+                } else {
+                    emptyList()
+                }
                 persist {
-                    StealthBlockedNumbersRepository.updateSchedule(
+                    StealthBlockedNumbersRepository.updateScheduleRanges(
                         this,
-                        number.number,
-                        enabled.isChecked,
-                        dayMask,
-                        startMinute,
-                        endMinute
+                        entry.number.number,
+                        scheduleRanges
                     )
                     runOnUiThread {
                         dialog.dismiss()
@@ -353,6 +486,75 @@ class ManageStealthBlockedNumbersActivity : BaseSimpleActivity() {
             }
         }
         dialog.show()
+    }
+
+    private inner class ScheduleEditor(
+        var startMinute: Int,
+        var endMinute: Int,
+        val days: Map<Int, CheckBox>
+    ) {
+        lateinit var startButton: Button
+        lateinit var endButton: Button
+
+        fun updateTimeLabels() {
+            startButton.text = "${getString(R.string.stealth_schedule_start)} ${formatTime(startMinute)}"
+            endButton.text = "${getString(R.string.stealth_schedule_end)} ${formatTime(endMinute)}"
+        }
+    }
+
+    private fun hasContactsPermission(): Boolean =
+        ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CONTACTS) ==
+            PackageManager.PERMISSION_GRANTED
+
+    private fun requestContactPermissionIfNeeded() {
+        if (!hasContactsPermission()) {
+            requestPermissions(arrayOf(Manifest.permission.READ_CONTACTS), CONTACT_PERMISSION_REQUEST)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == CONTACT_PERMISSION_REQUEST && grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
+            refreshNumbers()
+        } else if (requestCode == NOTIFICATION_PERMISSION_REQUEST && waitingForNotificationPermission) {
+            waitingForNotificationPermission = false
+            if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
+                launchCallRedirectionRoleRequest()
+            } else {
+                Toast.makeText(
+                    this,
+                    R.string.external_call_protection_notification_permission,
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+    }
+
+    private fun lookupContactName(number: String): String? {
+        if (!hasContactsPermission()) return null
+        val lookupUri = Uri.withAppendedPath(
+            ContactsContract.PhoneLookup.CONTENT_FILTER_URI,
+            Uri.encode(number)
+        )
+        return contentResolver.query(
+            lookupUri,
+            arrayOf(ContactsContract.PhoneLookup.DISPLAY_NAME),
+            null,
+            null,
+            null
+        )?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                cursor.getString(cursor.getColumnIndexOrThrow(ContactsContract.PhoneLookup.DISPLAY_NAME))
+                    ?.takeIf(String::isNotBlank)
+            } else {
+                null
+            }
+        }
     }
 
     private fun showTimePicker(currentMinute: Int, onTimeSelected: (Int) -> Unit) {
@@ -405,5 +607,8 @@ class ManageStealthBlockedNumbersActivity : BaseSimpleActivity() {
     companion object {
         private const val TAG = "ManageStealthNumbers"
         private const val wrapContent = ViewGroup.LayoutParams.WRAP_CONTENT
+        private const val CALL_REDIRECTION_ROLE_REQUEST = 5827
+        private const val CONTACT_PERMISSION_REQUEST = 5828
+        private const val NOTIFICATION_PERMISSION_REQUEST = 5829
     }
 }

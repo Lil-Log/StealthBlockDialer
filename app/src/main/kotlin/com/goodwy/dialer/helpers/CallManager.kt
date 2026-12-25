@@ -9,6 +9,7 @@ import android.telecom.VideoProfile
 import com.goodwy.dialer.extensions.getStateCompat
 import com.goodwy.dialer.extensions.hasCapability
 import com.goodwy.dialer.extensions.isConference
+import com.goodwy.dialer.extensions.isOutgoing
 import com.goodwy.dialer.models.AudioRoute
 import java.util.concurrent.CopyOnWriteArraySet
 
@@ -268,7 +269,9 @@ class CallManager {
         fun reject(rejectWithMessage: Boolean = false, textMessage: String? = null) {
             val currentCall = call
             val context = inCallService
+            val isIncomingCall = currentCall?.isOutgoing() != true
             if (
+                isIncomingCall &&
                 currentCall != null &&
                 (isStealthCall(currentCall) ||
                     (context != null && StealthCallPolicy.isActiveStealthNumber(

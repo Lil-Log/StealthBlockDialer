@@ -11,6 +11,8 @@ import com.goodwy.commons.helpers.SimpleContactsHelper
 
 object StealthCallPolicy {
     private const val TAG = "StealthCallPolicy"
+    private const val AUTHORIZATION_PREFS = "stealth_outgoing_authorizations"
+    private const val AUTHORIZATION_WINDOW_MS = 30_000L
 
     fun normalizedNumber(number: String?): String =
         number?.let { PhoneNumberUtils.normalizeNumber(it) }.orEmpty()
@@ -59,8 +61,29 @@ object StealthCallPolicy {
     fun numberForCall(call: Call?): String? =
         call?.details?.handle?.schemeSpecificPart
 
-    fun requiresOutgoingAuthentication(context: Context, number: String?): Boolean =
-        isRegisteredStealthNumber(context, number) || !isSavedContact(context, number)
+    fun requiresOutgoingAuthentication(context: Context, number: String?): Boolean {
+        if (number.isNullOrBlank() || PhoneNumberUtils.isEmergencyNumber(number)) return false
+        return isRegisteredStealthNumber(context, number) || !isSavedContact(context, number)
+    }
+
+    fun authorizeOutgoingCallOnce(context: Context, number: String?) {
+        val normalized = normalizedNumber(number)
+        if (normalized.isBlank()) return
+        context.getSharedPreferences(AUTHORIZATION_PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putLong(normalized, System.currentTimeMillis())
+            .apply()
+    }
+
+    fun consumeOutgoingCallAuthorization(context: Context, number: String?): Boolean {
+        val normalized = normalizedNumber(number)
+        if (normalized.isBlank()) return false
+        val preferences = context.getSharedPreferences(AUTHORIZATION_PREFS, Context.MODE_PRIVATE)
+        val authorizedAt = preferences.getLong(normalized, 0L)
+        preferences.edit().remove(normalized).apply()
+        return authorizedAt > 0L &&
+            System.currentTimeMillis() - authorizedAt in 0..AUTHORIZATION_WINDOW_MS
+    }
 
     fun requiresIncomingAuthentication(context: Context, call: Call?): Boolean =
         call?.state == Call.STATE_RINGING &&

@@ -5,12 +5,15 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import com.goodwy.commons.extensions.launchActivityIntent
+import com.goodwy.commons.extensions.getLaunchIntent
 import com.goodwy.commons.extensions.notificationManager
 import com.goodwy.commons.helpers.CURRENT_PHONE_NUMBER
 import com.goodwy.commons.helpers.IS_RIGHT_APP
 import com.goodwy.dialer.BuildConfig
+import com.goodwy.dialer.helpers.MISSED_CALL_ACK
 import com.goodwy.dialer.helpers.MISSED_CALL_BACK
 import com.goodwy.dialer.helpers.MISSED_CALL_MESSAGE
+import com.goodwy.dialer.helpers.StealthMissedCallReminder
 import com.goodwy.dialer.receivers.MissedCallReceiver.Companion.clearMissedCallCount
 
 //Empty activation to remove missed call notifications when you press to call or send a message
@@ -25,11 +28,19 @@ class NotificationActivity : SimpleActivity() {
         // When answering a call or message, we clear the counter for that number.
         phoneNumber.let {
             clearMissedCallCount(it)
+            StealthMissedCallReminder.acknowledge(this, it)
             notificationManager.cancel(it.hashCode())
 //            updateUnreadCountAndGroup(this)
         }
 
         when (intent.action) {
+            MISSED_CALL_ACK -> {
+                getLaunchIntent()?.apply {
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                    launchActivityIntent(this)
+                }
+            }
+
             MISSED_CALL_BACK -> phoneNumber.let {
                 Intent(Intent.ACTION_CALL).apply {
                     data = Uri.fromParts("tel", it, null)
